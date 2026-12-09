@@ -4,8 +4,10 @@ Annotation schemas
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 import re
+
+from app.schemas.snippet_comment import SnippetCommentExport
 
 
 # Accept namespace:key (key = digits, or alphanumeric/underscore/hyphen for e.g. local:species_slug), or custom:uuid
@@ -101,6 +103,9 @@ class AnnotationExport(BaseModel):
     snippet_start_time: float
     snippet_end_time: float
     snippet_duration: float
+
+    # Comments on this label, and on the whole snippet
+    comments: List[SnippetCommentExport] = []
     
     class Config:
         from_attributes = True

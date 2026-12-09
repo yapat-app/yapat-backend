@@ -30,6 +30,7 @@ from app.models.quick_label_entry import QuickLabelEntry, SOURCE_PRIORITY
 from app.models.annotation import Annotation as AnnotationModel
 from app.models.snippet import Snippet
 from app.models.recording import Recording
+from app.models.snippet_comment import SnippetComment
 from app.models.embedding import (
     EmbeddingJob,
     EmbeddingJobStatus,
@@ -64,6 +65,12 @@ from app.services.recording_metadata_import_service import (
 )
 from app.utils.recording_metadata_csv import MetadataCsvError
 from app.utils.dataset_response import dataset_to_dict
+from app.utils.snippet_comments import (
+    comments_for_row,
+    comments_to_csv_text,
+    export_comment,
+    quick_label_taxa,
+)
 from app.tasks.processing_tasks import process_dataset
 from app.services import scan_progress
 from app.config import settings
@@ -572,6 +579,27 @@ def export_dataset_annotations(
         for row in results
     ]
     
+    # Comments: one about the whole snippet goes on every label row of that
+    # snippet, one about some labels only on those labels' rows.
+    comments_by_snippet: dict = {}
+    if annotations_data:
+        for comment in (
+            db.query(SnippetComment)
+            .filter(SnippetComment.dataset_id == dataset_id)
+            .order_by(SnippetComment.created_at, SnippetComment.id)
+        ):
+            comments_by_snippet.setdefault(comment.snippet_id, []).append(
+                export_comment(comment)
+            )
+    taxa_by_label = quick_label_taxa(dataset.quick_labels)
+    for data in annotations_data:
+        data['comments'] = comments_for_row(
+            comments_by_snippet.get(data['snippet_id'], []),
+            data['taxon_id'],
+            data['resolved_name_snapshot'],
+            taxa_by_label,
+        )
+
     # Return based on format
     if format == "csv":
         # Generate CSV
@@ -581,7 +609,7 @@ def export_dataset_annotations(
                 'annotation_id', 'dataset_id', 'snippet_id', 'taxon_id', 
                 'resolved_name_snapshot', 'confidence', 'created_at', 'created_by',
                 'recording_file_name', 'recording_file_path', 'snippet_start_time',
-                'snippet_end_time', 'snippet_duration'
+                'snippet_end_time', 'snippet_duration', 'comments'
             ]
             output = StringIO()
             writer = csv.DictWriter(output, fieldnames=csv_headers)
@@ -591,7 +619,11 @@ def export_dataset_annotations(
             output = StringIO()
             writer = csv.DictWriter(output, fieldnames=annotations_data[0].keys())
             writer.writeheader()
-            writer.writerows(annotations_data)
+            # One readable line per row (the JSON export has the structured form).
+            writer.writerows(
+                {**data, 'comments': comments_to_csv_text(data['comments'])}
+                for data in annotations_data
+            )
             csv_content = output.getvalue()
         
         return Response(
