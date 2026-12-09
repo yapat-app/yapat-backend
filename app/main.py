@@ -27,6 +27,7 @@ from app.api import (
     pam_active_learning,
     reference_links,
     recordings,
+    snippet_comments,
     snippets,
     study_events,
     tasks,
@@ -79,6 +80,7 @@ app.include_router(auth.router, prefix=f"{settings.API_STR}/auth", tags=["auth"]
 app.include_router(teams.router, prefix=f"{settings.API_STR}/teams", tags=["teams"])
 app.include_router(datasets.router, prefix=f"{settings.API_STR}/datasets", tags=["datasets"])
 app.include_router(dataset_ingest.router, prefix=f"{settings.API_STR}/datasets", tags=["datasets"])
+app.include_router(snippet_comments.router, prefix=f"{settings.API_STR}/datasets", tags=["snippet-comments"])
 app.include_router(recordings.router, prefix=f"{settings.API_STR}/recordings", tags=["recordings"])
 app.include_router(snippets.router, prefix=f"{settings.API_STR}/snippets", tags=["snippets"])
 app.include_router(annotations.router, prefix=f"{settings.API_STR}/annotations", tags=["annotations"])
