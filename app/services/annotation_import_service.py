@@ -22,8 +22,10 @@ import json
 import logging
 import math
 import os
+import re
 import unicodedata
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from sqlalchemy import func
@@ -32,10 +34,12 @@ from sqlalchemy.orm import Session
 
 from app.core import taxonomy
 from app.models.annotation import Annotation as AnnotationModel
+from app.models.custom_taxonomy import CustomTaxonomy, TaxonomyStatus
 from app.models.dataset import Dataset
 from app.models.pam_active_learning import ALAnnotationSource, ALSnippetAnnotation
 from app.models.recording import Recording
 from app.models.snippet import Snippet
+from app.models.team import TeamMembership
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -90,6 +94,15 @@ def _norm_path(path: str) -> str:
     return stem + ext.lower()
 
 
+def _norm_label(name: str) -> str:
+    """Label name for comparing: NFC Unicode, single spaces, no case."""
+    return " ".join(unicodedata.normalize("NFC", name).split()).casefold()
+
+
+# The shape the database accepts for a custom label id.
+_CUSTOM_ID_RE = re.compile(r"^custom:[a-f0-9-]+$")
+
+
 class AnnotationImportError(ValueError):
     """The file as a whole cannot be used (not a missing row value)."""
 
@@ -113,6 +126,21 @@ class _Context:
     existing: Set[Tuple[int, str]]  # (snippet id, taxon id) already annotated
     taxon_names: Dict[str, str]  # taxon id -> name this dataset already uses for it
     default_snippet_set_id: Optional[int]
+    # (snippet id, normalised label name) already annotated, whatever the id
+    existing_names: Set[Tuple[int, str]] = field(default_factory=set)
+
+
+@dataclass
+class _Labels:
+    """Custom labels of the importing user's team, and the ones this file would add."""
+
+    team_id: Optional[int]
+    # normalised name -> (taxonomy id, name, status) of the team's labels
+    team_labels: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
+    # normalised name -> (taxonomy id, name) of labels this file would create
+    planned: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    # source taxon id -> (taxon id to use, name, "matched" | "created") or (None, reason, None)
+    remap: Dict[str, Tuple[Optional[str], str, Optional[str]]] = field(default_factory=dict)
 
 
 class AnnotationImportService:
@@ -133,6 +161,7 @@ class AnnotationImportService:
             "invalid": outcome["invalid"],
             "rows": outcome["rows"],
             "labels": outcome["labels"],
+            "labels_to_add": len(outcome["to_register"]),
         }
 
     def import_annotations(
@@ -143,6 +172,9 @@ class AnnotationImportService:
 
         if to_create:
             try:
+                # New labels first, so the annotations below point at labels that exist.
+                self._register_labels(user, outcome["team_id"], outcome["to_register"])
+                self.db.commit()
                 for batch in _chunks(to_create, _COMMIT_BATCH_SIZE):
                     self._save_batch(dataset_id, user, batch)
                     self.db.commit()
@@ -156,11 +188,133 @@ class AnnotationImportService:
         return {
             "total_rows": outcome["total_rows"],
             "imported": len(to_create),
+            "labels_added": len(outcome["to_register"]),
             "already_exist": outcome["already_exist"],
             "no_match": outcome["no_match"],
             "invalid": outcome["invalid"],
             "issues": outcome["issues"],
         }
+
+    # -- labels from another server -----------------------------------------
+
+    def _label_team_id(self, dataset_id: int, user: User) -> Optional[int]:
+        """The team that gets labels this import adds: the dataset's team when the
+        user belongs to it (or is an admin), otherwise the user's own team."""
+        from app.core.permissions import check_admin, check_team_member
+
+        team_id = (
+            self.db.query(Dataset.team_id).filter(Dataset.id == dataset_id).scalar()
+        )
+        if team_id is not None and (
+            check_admin(user) or check_team_member(user, team_id, self.db)
+        ):
+            return team_id
+        return (
+            self.db.query(TeamMembership.team_id)
+            .filter(TeamMembership.user_id == user.id)
+            .order_by(TeamMembership.id.asc())
+            .limit(1)
+            .scalar()
+        )
+
+    def _load_team_labels(self, labels: _Labels) -> None:
+        for taxonomy_id, name, status in (
+            self.db.query(
+                CustomTaxonomy.taxonomy_id, CustomTaxonomy.name, CustomTaxonomy.status
+            )
+            .filter(CustomTaxonomy.team_id == labels.team_id)
+            .order_by(CustomTaxonomy.id.asc())
+            .all()
+        ):
+            labels.team_labels.setdefault(
+                _norm_label(name or ""), (taxonomy_id, name, str(getattr(status, "value", status)))
+            )
+
+    def _remap_custom(
+        self, row: _Row, labels: _Labels
+    ) -> Tuple[Optional[str], str, Optional[str]]:
+        """A custom id this server does not know. Return (id to use, name, "matched" |
+        "created"), or (None, reason, None) when the row cannot be imported.
+
+        Same name in the team: use that label's id. Otherwise the label is added
+        with the file's id (a new id if that one is taken)."""
+        cached = labels.remap.get(row.taxon_id)
+        if cached:
+            return cached
+
+        result = self._remap_custom_uncached(row, labels)
+        labels.remap[row.taxon_id] = result
+        return result
+
+    def _remap_custom_uncached(
+        self, row: _Row, labels: _Labels
+    ) -> Tuple[Optional[str], str, Optional[str]]:
+        name = (row.name or "").strip()
+        if not name or name == row.taxon_id:
+            return None, (
+                f"label '{row.taxon_id}' is not known here and the file has no name for it"
+            ), None
+        if labels.team_id is None:
+            return None, "no team to add the label '%s' to" % name, None
+
+        if not labels.team_labels:
+            self._load_team_labels(labels)
+        key = _norm_label(name)
+
+        found = labels.team_labels.get(key)
+        if found:
+            taxonomy_id, label_name, status = found
+            if status != TaxonomyStatus.ACTIVE.value:
+                return None, f"label '{label_name}' exists in your team but is not active", None
+            return taxonomy_id, label_name, "matched"
+
+        planned = labels.planned.get(key)
+        if planned:
+            return planned[0], planned[1], "created"
+
+        taken = {t for t, _n in labels.planned.values()}
+        keep_id = (
+            row.taxon_id not in taken
+            and _CUSTOM_ID_RE.match(row.taxon_id) is not None
+            and self.db.query(CustomTaxonomy.id)
+            .filter(CustomTaxonomy.taxonomy_id == row.taxon_id)
+            .first()
+            is None
+        )
+        new_id = row.taxon_id if keep_id else f"custom:{uuid.uuid4()}"
+        labels.planned[key] = (new_id, name)
+        return new_id, name, "created"
+
+    def _register_labels(
+        self, user: User, team_id: Optional[int], new_labels: List[Tuple[str, str]]
+    ) -> None:
+        """Add the labels the file brought, the way the annotation hub adds one."""
+        if not new_labels:
+            return
+        for taxonomy_id, name in new_labels:
+            self.db.add(
+                CustomTaxonomy(
+                    taxonomy_id=taxonomy_id,
+                    team_id=team_id,
+                    created_by_user_id=user.id,
+                    name=name,
+                    description="Added by annotation import",
+                    taxonomy_data={
+                        "nodes": [
+                            {
+                                "id": name,
+                                "name": name,
+                                "rank": "label_code",
+                                "metadata": {"source": IMPORT_SOURCE},
+                                "children": [],
+                            }
+                        ]
+                    },
+                    status=TaxonomyStatus.ACTIVE.value,
+                    is_global=False,
+                )
+            )
+        self.db.flush()
 
     # -- saving -------------------------------------------------------------
 
@@ -257,6 +411,7 @@ class AnnotationImportService:
         label_stats: Dict[str, Dict[str, Any]] = {}
         taxa: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
         names_used: Dict[str, str] = {}
+        labels = _Labels(team_id=self._label_team_id(dataset_id, user))
 
         def record(
             status: str,
@@ -312,21 +467,40 @@ class AnnotationImportService:
             if row.taxon_id not in taxa:
                 taxa[row.taxon_id] = self._resolve_taxon(row.taxon_id, user)
             resolved_name, problem = taxa[row.taxon_id]
-            if resolved_name is None:
+            final_id = row.taxon_id
+            note: Optional[str] = None
+            if resolved_name is None and row.taxon_id.startswith("custom:"):
+                # An id from another server: use the label with that name, or add it.
+                final_id, resolved_name, how = self._remap_custom(row, labels)
+                if final_id is None:
+                    record("invalid", index, raw, row, reason=resolved_name)
+                    continue
+                note = (
+                    f"label '{resolved_name}' already exists here under another id"
+                    if how == "matched"
+                    else f"label '{resolved_name}' will be added to your team"
+                )
+            elif resolved_name is None:
                 record("invalid", index, raw, row, reason=problem or "species could not be resolved")
                 continue
 
             # One name per species, so it cannot split into two labels: the name
             # this dataset already uses, else the taxonomy's own name, else the
             # file's name (for ids the taxonomy only echoes back).
-            if row.taxon_id not in names_used:
-                names_used[row.taxon_id] = ctx.taxon_names.get(row.taxon_id) or (
+            if final_id not in names_used:
+                names_used[final_id] = ctx.taxon_names.get(final_id) or (
                     resolved_name
-                    if resolved_name != row.taxon_id
+                    if resolved_name != final_id
                     else (row.name or resolved_name)
                 )
-            name = names_used[row.taxon_id]
-            key = (snippet_id, row.taxon_id)
+            name = names_used[final_id]
+            key = (snippet_id, final_id)
+            if note and (snippet_id, _norm_label(name)) in ctx.existing_names:
+                record(
+                    "already_exist", index, raw, row, name,
+                    reason="this snippet already has a label with this name",
+                )
+                continue
             if key in ctx.existing:
                 record(
                     "already_exist", index, raw, row, name,
@@ -340,13 +514,25 @@ class AnnotationImportService:
                 )
                 continue
             seen.add(key)
-            to_create.append((snippet_id, row, name))
-            record("will_import", index, raw, row, name)
+            to_create.append((snippet_id, replace(row, taxon_id=final_id), name))
+            record("will_import", index, raw, row, name, reason=note)
 
-        labels = sorted(
+        label_summary = sorted(
             label_stats.values(),
             key=lambda l: -(l["will_import"] + l["already_exist"] + l["no_match"] + l["invalid"]),
         )[:_MAX_LABELS_RETURNED]
+        for item in label_summary:
+            target = labels.remap.get(item["taxon_id"])
+            if target and target[0] is not None:
+                item["action"] = target[2]
+
+        # Only labels that a row will actually use are added.
+        used = {row.taxon_id for _snippet, row, _name in to_create}
+        to_register = [
+            (taxonomy_id, label_name)
+            for taxonomy_id, label_name in labels.planned.values()
+            if taxonomy_id in used
+        ]
 
         issues = [
             {"row": r["row"], "reason": r["reason"]}
@@ -358,8 +544,10 @@ class AnnotationImportService:
             "total_rows": len(raw_rows),
             "to_create": to_create,
             "rows": rows_out,
-            "labels": labels,
+            "labels": label_summary,
             "issues": issues,
+            "to_register": to_register,
+            "team_id": labels.team_id,
             **counts,
         }
 
@@ -500,6 +688,7 @@ class AnnotationImportService:
 
         snippets: Dict[int, List[Tuple[int, float, float, int]]] = {}
         existing: Set[Tuple[int, str]] = set()
+        existing_names: Set[Tuple[int, str]] = set()
         for chunk in _chunks(recording_ids):
             for snip_id, rec_id, start, end, set_id in (
                 self.db.query(
@@ -513,15 +702,19 @@ class AnnotationImportService:
                 .all()
             ):
                 snippets.setdefault(rec_id, []).append((snip_id, start, end, set_id))
-            existing.update(
-                (snippet_id, taxon_id)
-                for snippet_id, taxon_id in self.db.query(
-                    AnnotationModel.snippet_id, AnnotationModel.taxon_id
+            for snippet_id, taxon_id, label_name in (
+                self.db.query(
+                    AnnotationModel.snippet_id,
+                    AnnotationModel.taxon_id,
+                    AnnotationModel.resolved_name_snapshot,
                 )
                 .join(Snippet, AnnotationModel.snippet_id == Snippet.id)
                 .filter(Snippet.recording_id.in_(chunk))
                 .all()
-            )
+            ):
+                existing.add((snippet_id, taxon_id))
+                if label_name:
+                    existing_names.add((snippet_id, _norm_label(label_name)))
 
         taxon_names: Dict[str, str] = {}
         for chunk in _chunks(sorted(taxon_ids)):
@@ -547,7 +740,9 @@ class AnnotationImportService:
             .filter(Dataset.id == dataset_id)
             .scalar()
         )
-        return _Context(recordings, snippets, existing, taxon_names, default_set_id)
+        return _Context(
+            recordings, snippets, existing, taxon_names, default_set_id, existing_names
+        )
 
     @staticmethod
     def _find_snippet(

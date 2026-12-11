@@ -429,3 +429,230 @@ def test_a_file_over_the_size_limit_is_refused(world):
     too_big = b"x" * (MAX_UPLOAD_BYTES + 1)  # what the endpoints pass on: limit + 1 byte
     with pytest.raises(AnnotationImportError, match="exceeds"):
         world.svc.preview(world.ds.id, world.user, too_big, "x.csv")
+
+
+# ── custom labels from another server ─────────────────────────────────────────
+
+NOVA_BIO = "custom:aaaa1111"        # "Other biophony" on the server the file came from
+NOVA_NO_BIO = "custom:bbbb2222"     # "No biophony" on the same server
+
+
+@pytest.fixture
+def team_world(world, monkeypatch):
+    """The dataset belongs to a team; the importer is its owner (not an admin)."""
+    from app.models.custom_taxonomy import CustomTaxonomy
+    from app.models.team import Team, TeamMembership, TeamRole
+
+    # custom: ids resolve from the database, like the real resolver.
+    previous = taxonomy.resolve_taxon_id
+
+    def resolve(taxon_id, db_session=None):
+        if taxon_id.startswith("custom:"):
+            row = (
+                db_session.query(CustomTaxonomy)
+                .filter(CustomTaxonomy.taxonomy_id == taxon_id)
+                .first()
+            )
+            if not row:
+                return None
+            return {
+                "taxon_id": taxon_id,
+                "canonical_name": row.name,
+                "taxonomy_type": "custom",
+            }
+        return previous(taxon_id, db_session=db_session)
+
+    monkeypatch.setattr(taxonomy, "resolve_taxon_id", resolve)
+
+    team = Team(name="Team 16")
+    owner = User(username="owner", hashed_password="x", role=UserRole.USER)
+    world.db.add_all([team, owner])
+    world.db.commit()
+    world.db.add(TeamMembership(team_id=team.id, user_id=owner.id, role=TeamRole.OWNER))
+    world.ds.team_id = team.id
+    world.db.commit()
+    world.team = team
+    world.owner = owner
+    world.label = lambda tid, name, team_id=None, status="active": world.db.add(
+        CustomTaxonomy(
+            taxonomy_id=tid, team_id=team_id or team.id, created_by_user_id=owner.id,
+            name=name, taxonomy_data={"nodes": []}, status=status,
+        )
+    ) or world.db.commit()
+    return world
+
+
+def _run(w, *rows, user=None, commit=True):
+    method = w.svc.import_annotations if commit else w.svc.preview
+    return method(w.ds.id, user or w.owner, _csv(*rows), "x.csv")
+
+
+def _saved(w):
+    return {(a.snippet_id, a.taxon_id, a.resolved_name_snapshot) for a in w.db.query(Annotation).all()}
+
+
+def test_a_known_custom_id_is_used_as_it_is(team_world):
+    w = team_world
+    w.label(NOVA_BIO, "Other biophony")
+    result = _run(w, f"a.wav,0,3,{NOVA_BIO},Other biophony,0.9")
+    assert result["imported"] == 1 and result["labels_added"] == 0
+    assert _saved(w) == {(w.s1.id, NOVA_BIO, "Other biophony")}
+
+
+def test_unknown_id_with_the_same_name_uses_the_existing_label(team_world):
+    w = team_world
+    w.label("custom:cccc3333", "Other biophony")  # this server's own id for it
+    result = _run(w, f"a.wav,0,3,{NOVA_BIO},other  BIOPHONY,0.9")
+    assert result["imported"] == 1 and result["labels_added"] == 0
+    # saved under this server's id and name; no second label was made
+    assert _saved(w) == {(w.s1.id, "custom:cccc3333", "Other biophony")}
+    from app.models.custom_taxonomy import CustomTaxonomy
+    assert w.db.query(CustomTaxonomy).count() == 1
+
+
+def test_unknown_id_and_name_adds_the_label_with_the_files_id(team_world):
+    from app.models.custom_taxonomy import CustomTaxonomy
+
+    w = team_world
+    result = _run(w, f"a.wav,0,3,{NOVA_NO_BIO},No biophony,0.9")
+    assert result["imported"] == 1 and result["labels_added"] == 1
+    assert _saved(w) == {(w.s1.id, NOVA_NO_BIO, "No biophony")}
+    label = w.db.query(CustomTaxonomy).one()
+    assert (label.taxonomy_id, label.name, label.team_id) == (NOVA_NO_BIO, "No biophony", w.team.id)
+    assert label.created_by_user_id == w.owner.id and not label.is_global
+    # the new label resolves like any other, and shows up in the active-learning labels
+    assert taxonomy.resolve_taxon_id(NOVA_NO_BIO, db_session=w.db)["canonical_name"] == "No biophony"
+    assert {l.label for l in w.db.query(ALSnippetAnnotation).all()} == {"No biophony"}
+
+
+def test_preview_describes_the_labels_and_writes_nothing(team_world):
+    from app.models.custom_taxonomy import CustomTaxonomy
+
+    w = team_world
+    w.label("custom:cccc3333", "Other biophony")
+    result = _run(
+        w,
+        f"a.wav,0,3,{NOVA_BIO},Other biophony,0.9",
+        f"a.wav,3,6,{NOVA_NO_BIO},No biophony,0.9",
+        commit=False,
+    )
+    assert result["will_import"] == 2 and result["labels_to_add"] == 1
+    actions = {l["taxon_id"]: l["action"] for l in result["labels"]}
+    assert actions == {NOVA_BIO: "matched", NOVA_NO_BIO: "created"}
+    reasons = {r["taxon_id"]: r["reason"] for r in result["rows"]}
+    assert "already exists" in reasons[NOVA_BIO] and "will be added" in reasons[NOVA_NO_BIO]
+    assert w.db.query(Annotation).count() == 0
+    assert w.db.query(CustomTaxonomy).count() == 1  # nothing added by a preview
+
+
+def test_the_files_id_is_not_reused_when_another_team_already_has_it(team_world):
+    from app.models.custom_taxonomy import CustomTaxonomy
+    from app.models.team import Team
+
+    w = team_world
+    other = Team(name="Other team")
+    w.db.add(other)
+    w.db.commit()
+    w.label(NOVA_NO_BIO, "Something else", team_id=other.id)
+
+    result = _run(w, f"a.wav,0,3,{NOVA_NO_BIO},No biophony,0.9")
+    assert result["imported"] == 1 and result["labels_added"] == 1
+    mine = w.db.query(CustomTaxonomy).filter(CustomTaxonomy.team_id == w.team.id).one()
+    assert mine.name == "No biophony" and mine.taxonomy_id != NOVA_NO_BIO
+    assert mine.taxonomy_id.startswith("custom:")
+    # the other team's label is untouched
+    theirs = w.db.query(CustomTaxonomy).filter(CustomTaxonomy.team_id == other.id).one()
+    assert (theirs.taxonomy_id, theirs.name) == (NOVA_NO_BIO, "Something else")
+
+
+def test_unknown_id_without_a_name_is_skipped_with_a_reason(team_world):
+    from app.models.custom_taxonomy import CustomTaxonomy
+
+    w = team_world
+    result = _run(
+        w,
+        f"a.wav,0,3,{NOVA_BIO},,0.9",
+        "a.wav,3,6,gbif:1,Species 1,0.9",
+    )
+    assert result["invalid"] == 1 and result["imported"] == 1
+    assert "no name" in result["issues"][0]["reason"]
+    assert w.db.query(CustomTaxonomy).count() == 0
+
+
+def test_two_source_ids_with_one_name_share_one_new_label(team_world):
+    from app.models.custom_taxonomy import CustomTaxonomy
+
+    w = team_world
+    result = _run(
+        w,
+        f"a.wav,0,3,{NOVA_BIO},Other biophony,0.9",
+        f"a.wav,3,6,custom:dddd4444,Other biophony,0.9",
+    )
+    assert result["imported"] == 2 and result["labels_added"] == 1
+    assert w.db.query(CustomTaxonomy).count() == 1
+    assert {taxon for _s, taxon, _n in _saved(w)} == {NOVA_BIO}
+
+
+def test_a_snippet_that_already_has_the_label_under_another_id_is_skipped(team_world):
+    w = team_world
+    w.label("custom:cccc3333", "Other biophony")
+    w.db.add(
+        Annotation(
+            snippet_id=w.s1.id, user_id=w.owner.id,
+            taxon_id="custom:eeee5555", resolved_name_snapshot="Other biophony",
+        )
+    )
+    w.db.commit()
+    result = _run(w, f"a.wav,0,3,{NOVA_BIO},Other biophony,0.9")
+    assert result["imported"] == 0 and result["already_exist"] == 1
+    assert w.db.query(Annotation).count() == 1
+
+
+def test_importing_the_same_file_again_adds_nothing(team_world):
+    from app.models.custom_taxonomy import CustomTaxonomy
+
+    w = team_world
+    rows = (
+        f"a.wav,0,3,{NOVA_NO_BIO},No biophony,0.9",
+        f"a.wav,3,6,{NOVA_BIO},Other biophony,0.9",
+    )
+    first = _run(w, *rows)
+    assert first["imported"] == 2 and first["labels_added"] == 2
+    again = _run(w, *rows)
+    assert again["imported"] == 0 and again["already_exist"] == 2 and again["labels_added"] == 0
+    assert w.db.query(Annotation).count() == 2
+    assert w.db.query(CustomTaxonomy).count() == 2
+
+
+def test_a_label_that_exists_but_is_archived_is_not_duplicated(team_world):
+    from app.models.custom_taxonomy import CustomTaxonomy
+
+    w = team_world
+    w.label("custom:cccc3333", "Other biophony", status="archived")
+    result = _run(w, f"a.wav,0,3,{NOVA_BIO},Other biophony,0.9")
+    assert result["imported"] == 0 and result["invalid"] == 1
+    assert "not active" in result["issues"][0]["reason"]
+    assert w.db.query(CustomTaxonomy).count() == 1
+
+
+def test_other_kinds_of_ids_are_unchanged(team_world):
+    result = _run(team_world, "a.wav,0,3,nope:1,Nope,0.9", "a.wav,3,6,local:x,X,0.9")
+    assert result["invalid"] == 1 and result["imported"] == 1
+
+
+def test_an_admin_importing_into_a_team_dataset_adds_labels_to_that_team(team_world):
+    from app.models.custom_taxonomy import CustomTaxonomy
+
+    w = team_world
+    result = _run(w, f"a.wav,0,3,{NOVA_BIO},Other biophony,0.9", user=w.user)  # w.user is the admin
+    assert result["labels_added"] == 1
+    assert w.db.query(CustomTaxonomy).one().team_id == w.team.id
+
+
+def test_without_any_team_new_labels_are_not_made(world, monkeypatch):
+    # world has an admin importer, a dataset with no team, and no memberships
+    result = world.svc.import_annotations(
+        world.ds.id, world.user, _csv(f"a.wav,0,3,{NOVA_BIO},Other biophony,0.9"), "x.csv"
+    )
+    assert result["imported"] == 0 and result["invalid"] == 1
+    assert "no team" in result["issues"][0]["reason"]

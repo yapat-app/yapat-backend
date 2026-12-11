@@ -138,6 +138,13 @@ class AnnotationImportLabel(BaseModel):
     already_exist: int = 0
     no_match: int = 0
     invalid: int = 0
+    action: Optional[Literal["matched", "created"]] = Field(
+        None,
+        description=(
+            "Only for a custom id this server does not know: 'matched' = an existing "
+            "label with the same name is used, 'created' = the label will be added"
+        ),
+    )
 
 
 class AnnotationImportPreview(BaseModel):
@@ -155,12 +162,16 @@ class AnnotationImportPreview(BaseModel):
     labels: list[AnnotationImportLabel] = Field(
         description="Every species in the file with its row counts per status, most rows first"
     )
+    labels_to_add: int = Field(
+        0, description="New labels the import would add to the team (custom ids from another server)"
+    )
 
 
 class AnnotationImportResult(BaseModel):
     """Result of committing an annotation import."""
     total_rows: int
     imported: int
+    labels_added: int = Field(0, description="New labels added to the team by this import")
     already_exist: int
     no_match: int
     invalid: int
