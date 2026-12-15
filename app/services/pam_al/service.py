@@ -690,7 +690,22 @@ class PAMActiveLearningService:
             AnnotationModel.user_id == user_id,
         ).delete(synchronize_session=False)
 
+        # A snippet holds each taxon once, whoever added it. The hub sends every
+        # label on the snippet, other users' included; those are already stored
+        # under their user, so adding them again would fail the whole save.
+        others_taxa = {
+            taxon_id
+            for (taxon_id,) in self.db.query(AnnotationModel.taxon_id).filter(
+                AnnotationModel.snippet_id == snippet_id,
+                AnnotationModel.user_id != user_id,
+            )
+        }
+        added: set[str] = set()
+
         for item in resolved_items:
+            if item["taxon_id"] in others_taxa or item["taxon_id"] in added:
+                continue
+            added.add(item["taxon_id"])
             self.db.add(
                 AnnotationModel(
                     snippet_id=snippet_id,
